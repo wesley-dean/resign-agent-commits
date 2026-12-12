@@ -14,7 +14,8 @@ history.
 
 ### list_repos.bash
 
-The command enumerates repositories for one configured owner.
+In the default repository mode, the command enumerates repositories for one
+or more configured owners.
 
 STDOUT contains only repositories selected for downstream processing, one
 `OWNER/NAME` value per line.  Diagnostics belong on STDERR.
@@ -27,6 +28,35 @@ The default branch patterns are:
 ```text
 agent/*,ai/*,codex/*
 ```
+
+### Pull-request discovery
+
+Both commands accept `--discovery-unit` or `DISCOVERY_UNIT` with values
+`repository` (default) and `pull-request`.  Both accept comma-separated
+`OWNER` values, normalized case-insensitively with empty entries rejected.
+Repository mode accepts qualified names without an owner restriction in the
+signer; unqualified names require exactly one configured owner.
+
+Pull-request mode requires OWNER and a single ordinary account login in
+`PR_AUTHOR` (or `--pr-author`).  Discovery searches each owner for open PRs
+by that login, paginates, and emits `OWNER/NAME#NUMBER` records.  An incomplete
+search or owner lookup failure is nonzero even when other owners succeed.
+The repository limit applies per owner in repository mode only.
+
+The signer independently validates the PR identifier and current PR metadata.
+Only open, matching-author, same-repository heads within the owner and branch
+constraints are processed.  Archived and fork repositories are excluded by
+default; `--include-archived` and `--include-forks` control the PR repository,
+not cross-repository heads.  The signer deduplicates identical head targets
+and compares the exact head ref and SHA with the remote before cloning.
+A changed or deleted head is a race skip.  PR state is a snapshot; closure
+after metadata lookup cannot be ruled out.  API failures are failures.
+
+PR_AUTHOR selects work only.  Each invocation uses one configured agent
+name, email, and private key; a second agent requires a separate invocation.
+No PR candidates is a successful no-op.  Pipeline callers must inspect both
+statuses; discovery failure takes precedence over the signer's status 2.
+See ADR-023.
 
 ### resign_commits.bash
 

@@ -6,7 +6,7 @@ to the eligible agent-owned suffix of those branches.
 
 ## Commands
 
-`list_repos.bash` enumerates repositories for one owner and writes only
+`list_repos.bash` enumerates repositories for one or more owners and, by default, writes only
 repositories that expose at least one configured matching branch.  The default
 patterns are `agent/*,ai/*,codex/*`.
 
@@ -45,6 +45,26 @@ pushing:
 src/list_repos.bash |
   src/resign_commits.bash --dry-run
 ```
+
+Both commands accept `DISCOVERY_UNIT=repository|pull-request` (default:
+`repository`) and comma-separated `OWNER` values.  Pull-request discovery
+selects open PRs by one `PR_AUTHOR` account.  Discovery emits exact
+`OWNER/NAME#NUMBER` records; the signer independently checks the current
+PR and processes only its matching same-repository head branch.
+
+For scheduled work, configure both commands consistently, for example:
+
+```bash
+export DISCOVERY_UNIT=pull-request
+export OWNER=wesley-dean,kdaweb
+export PR_AUTHOR=wesley-dean-agent
+src/list_repos.bash | src/resign_commits.bash
+```
+
+Provision one matching commit identity and signing key per invocation.
+Use a separate invocation for another signing identity.  Inspect both
+pipeline exit statuses: discovery failure takes precedence over signer
+status 2.  An empty PR queue is a successful no-op.
 
 See [the specification](doc/resign-agent-commits-spec.md) and
 [threat model](doc/threat-model.md).

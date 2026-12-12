@@ -241,7 +241,20 @@ failures now returns status 2, while execution and verification failures
 return status 1 and take precedence.  The blocked counter is independent of
 failed branches; safe skips and signing restrictions remain unchanged.
 This partially supersedes ADR-019's aggregate reporting contract without
-expanding signing authority.  Jenkins may classify status 2 as unstable
+expanding signing authority.  ADR-023 allows explicit PR-first selection
+without changing this result contract.  Jenkins may classify status 2 as unstable
 after deploying the revised release and updating its job definition.
 
 See [ADR-022](adr/ADR-022-distinguish-blocked-signing-from-execution-failure.md).
+
+### ADR-023: Select Repository or Pull Request Discovery
+
+Both commands support repository-first and opt-in PR-first discovery, with
+multiple permitted owners and a single PR author in PR mode.  The signer
+revalidates exact PR identifiers and same-repository head state, then applies
+the existing signing restrictions to only the selected branch.  PR author
+metadata does not authorize signing or determine a private key.  This
+extends ADR-018 and partially refines ADR-022's PR-selection restriction;
+default repository behavior and aggregate outcome semantics remain intact.
+
+See [ADR-023](adr/ADR-023-select-repository-or-pull-request-discovery.md).

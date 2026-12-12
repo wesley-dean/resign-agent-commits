@@ -69,6 +69,23 @@ suffix.
 Residual risk: configured email identity is not itself cryptographic proof of who
 created the original unsigned commit.
 
+### PR identity or target confusion
+
+Threat: an attacker supplies a candidate PR whose author, owner, or head
+repository differs from the intended signing target, or exploits stale
+discovery or incomplete search to misreport completed work.
+
+Mitigation: PR mode validates candidate identifiers, independently fetches
+exact PR metadata, limits the head to the permitted base repository, checks
+branch patterns and the remote head SHA, and retains the existing signing
+eligibility and push constraints.  Discovery and lookup failures remain
+nonzero.  Each invocation uses one independently provisioned signing key.
+
+Residual risk: GitHub search visibility and indexing are not complete
+portfolio guarantees.  PR state can change after inspection.  The operator
+must provision a key and commit identity appropriate to the selected
+account; PR authorship and commit email are not cryptographic authorization.
+
 ### Rewriting human or merge history
 
 Threat: force rewriting crosses a human or merge boundary.

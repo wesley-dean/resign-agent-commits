@@ -26,6 +26,7 @@ umask 077
 
 PROGRAM_NAME="${0##*/}"
 
+DEFAULT_DISCOVERY_UNIT="repository"
 DEFAULT_GIT_HOST="github.com"
 DEFAULT_GIT_USER="git"
 DEFAULT_GIT_TRANSPORT="https"
@@ -65,7 +66,8 @@ Usage:
 Resign eligible commits on matching Git branches using an SSH signing key.
 
 Repositories may be supplied as positional arguments or one per line on STDIN.
-A repository may be specified as OWNER/NAME or, when --owner is supplied, NAME.
+Repository mode accepts OWNER/NAME or NAME with exactly one configured owner.
+Pull-request mode accepts OWNER/NAME#NUMBER records instead.
 
 Configuration precedence:
   command-line arguments
@@ -78,8 +80,14 @@ Options:
       Read configuration from FILE.  If omitted, .env is read when present.
 
   --owner OWNER
-      Restrict repositories to this owner.  Required when repository names are
-      supplied without an owner.
+      Comma-separated permitted repository owners.  Unqualified names require
+      exactly one owner; pull-request mode requires at least one owner.
+
+  --discovery-unit UNIT
+      repository (default) or pull-request.
+
+  --pr-author LOGIN
+      One GitHub account login; required in pull-request mode.
 
   --git-host HOST
       Git host.  Default: ${DEFAULT_GIT_HOST}
@@ -111,6 +119,13 @@ Options:
       SSH public signing key.  Optional; when omitted, it is derived from the
       private key with ssh-keygen.
 
+  --include-archived
+      Allow archived repositories in pull-request mode (default: false).
+
+  --include-forks
+      Allow fork repositories in pull-request mode (default: false).
+      Cross-repository pull-request heads are always excluded.
+
   --dry-run
       Inspect repositories and report proposed changes without rewriting or
       pushing commits.
@@ -129,6 +144,10 @@ Exit statuses:
 Environment variables:
   ENV_FILE
   OWNER
+  DISCOVERY_UNIT
+  PR_AUTHOR
+  INCLUDE_ARCHIVED
+  INCLUDE_FORKS
   GIT_HOST
   GIT_USER
   GIT_TRANSPORT
@@ -447,6 +466,48 @@ valid_repository_name() {
   [[ "$1" =~ ^[A-Za-z0-9._-]+$ ]]
 }
 
+## @fn normalize_owners()
+## @brief Validates and normalizes a comma-separated repository owner list.
+## @details
+## Account names are case-insensitive.  Empty fields (including trailing
+## commas) and unsafe names are rejected rather than silently broadening
+## the permitted repository set.  Repeated names retain their first position.
+##
+## @param owners Nonempty comma-separated account names.
+##
+## @par STDIN
+## Nothing is read from STDIN.
+## @par STDOUT
+## Canonical comma-separated lowercase names on success.
+## @par STDERR
+## Nothing is intentionally written to STDERR.
+##
+## @returns Normalized owner list.
+## @retval 0 All names were valid.
+## @retval 1 At least one field was invalid.
+##
+## @par Examples
+## @code
+## normalize_owners 'Example, organization, example'
+## @endcode
+normalize_owners() {
+  local rest="$1"
+  local owner
+  local normalized=""
+
+  while :; do
+    owner="$(trim "${rest%%,*}")"
+    valid_owner "${owner}" || return 1
+    owner="${owner,,}"
+    if [[ ",${normalized}," != *",${owner},"* ]]; then
+      normalized="${normalized:+${normalized},}${owner}"
+    fi
+    [[ "${rest}" == *,* ]] || break
+    rest="${rest#*,}"
+  done
+  printf '%s\n' "${normalized}"
+}
+
 ## @fn valid_git_host()
 ## @brief Validates the restricted Git host grammar.
 ## @details
@@ -607,9 +668,10 @@ load_env_file() {
     value="$(strip_env_quotes "${value}")"
 
     case "${key}" in
-      OWNER | GIT_HOST | GIT_USER | GIT_TRANSPORT | GH_TOKEN | BRANCH_PATTERNS | BRANCH_PATTERN | \
+      OWNER | DISCOVERY_UNIT | PR_AUTHOR | GIT_HOST | GIT_USER | GIT_TRANSPORT | \
+        GH_TOKEN | BRANCH_PATTERNS | BRANCH_PATTERN | \
         AGENT_NAME | AGENT_EMAIL | SIGNING_KEY_PATH | SIGNING_PUBLIC_KEY_PATH | \
-        DRY_RUN | VERBOSE)
+        DRY_RUN | VERBOSE | INCLUDE_ARCHIVED | INCLUDE_FORKS)
         printf -v "${key}" '%s' "${value}"
         ;;
       *)
@@ -647,8 +709,10 @@ capture_process_environment() {
   local name
 
   for name in \
-    ENV_FILE OWNER GIT_HOST GIT_USER GIT_TRANSPORT GH_TOKEN BRANCH_PATTERNS BRANCH_PATTERN \
-    AGENT_NAME AGENT_EMAIL SIGNING_KEY_PATH SIGNING_PUBLIC_KEY_PATH DRY_RUN VERBOSE; do
+    ENV_FILE OWNER DISCOVERY_UNIT PR_AUTHOR GIT_HOST GIT_USER GIT_TRANSPORT GH_TOKEN \
+    BRANCH_PATTERNS BRANCH_PATTERN \
+    AGENT_NAME AGENT_EMAIL SIGNING_KEY_PATH SIGNING_PUBLIC_KEY_PATH DRY_RUN VERBOSE \
+    INCLUDE_ARCHIVED INCLUDE_FORKS; do
     printf -v "PROCESS_${name}_SET" '%s' "false"
     printf -v "PROCESS_${name}" '%s' ""
 
@@ -689,8 +753,10 @@ apply_process_environment() {
   local value_variable
 
   for name in \
-    OWNER GIT_HOST GIT_USER GIT_TRANSPORT GH_TOKEN BRANCH_PATTERNS BRANCH_PATTERN \
-    AGENT_NAME AGENT_EMAIL SIGNING_KEY_PATH SIGNING_PUBLIC_KEY_PATH DRY_RUN VERBOSE; do
+    OWNER DISCOVERY_UNIT PR_AUTHOR GIT_HOST GIT_USER GIT_TRANSPORT GH_TOKEN \
+    BRANCH_PATTERNS BRANCH_PATTERN \
+    AGENT_NAME AGENT_EMAIL SIGNING_KEY_PATH SIGNING_PUBLIC_KEY_PATH DRY_RUN VERBOSE \
+    INCLUDE_ARCHIVED INCLUDE_FORKS; do
     set_variable="PROCESS_${name}_SET"
     value_variable="PROCESS_${name}"
 
@@ -805,6 +871,22 @@ parse_options() {
       --owner=*)
         OWNER="${1#*=}"
         ;;
+      --discovery-unit)
+        shift
+        [[ $# -gt 0 ]] || die "--discovery-unit requires a value"
+        DISCOVERY_UNIT="$1"
+        ;;
+      --discovery-unit=*)
+        DISCOVERY_UNIT="${1#*=}"
+        ;;
+      --pr-author)
+        shift
+        [[ $# -gt 0 ]] || die "--pr-author requires a value"
+        PR_AUTHOR="$1"
+        ;;
+      --pr-author=*)
+        PR_AUTHOR="${1#*=}"
+        ;;
       --git-host)
         shift
         [[ $# -gt 0 ]] || die "--git-host requires a value"
@@ -876,6 +958,12 @@ parse_options() {
         ;;
       --signing-public-key=*)
         SIGNING_PUBLIC_KEY_PATH="${1#*=}"
+        ;;
+      --include-archived)
+        INCLUDE_ARCHIVED="true"
+        ;;
+      --include-forks)
+        INCLUDE_FORKS="true"
         ;;
       --dry-run)
         DRY_RUN="true"
@@ -1026,7 +1114,23 @@ validate_configuration() {
   [[ -n "${SIGNING_KEY_PATH}" ]] || die "SIGNING_KEY_PATH must be provided"
   [[ -r "${SIGNING_KEY_PATH}" ]] || die "Unable to read signing key: ${SIGNING_KEY_PATH}"
 
-  [[ -z "${OWNER}" ]] || valid_owner "${OWNER}" || die "Invalid OWNER: ${OWNER}"
+  if [[ -n "${OWNER}" ]]; then
+    OWNER="$(normalize_owners "${OWNER}")" || die "Invalid OWNER list"
+  fi
+  case "${DISCOVERY_UNIT}" in
+    repository) ;;
+    pull-request)
+      [[ -n "${OWNER}" ]] || die "OWNER is required for pull-request discovery"
+      valid_owner "${PR_AUTHOR}" || die "PR_AUTHOR must be one GitHub account name"
+      PR_AUTHOR="${PR_AUTHOR,,}"
+      ;;
+    *) die "DISCOVERY_UNIT must be repository or pull-request" ;;
+  esac
+  if [[ "${DISCOVERY_UNIT}" == "pull-request" ]]; then
+    command -v gh >/dev/null 2>&1 || die "gh is required for pull-request mode"
+    is_true_or_false "${INCLUDE_ARCHIVED}" || die "Invalid INCLUDE_ARCHIVED"
+    is_true_or_false "${INCLUDE_FORKS}" || die "Invalid INCLUDE_FORKS"
+  fi
   valid_git_host "${GIT_HOST}" || die "Invalid GIT_HOST: ${GIT_HOST}"
 
   if [[ -n "${SIGNING_PUBLIC_KEY_PATH}" ]]; then
@@ -1125,7 +1229,7 @@ normalize_repository() {
   repository="${repository%.git}"
 
   if [[ "${repository}" != */* ]]; then
-    [[ -n "${OWNER}" ]] || return 2
+    [[ -n "${OWNER}" && "${OWNER}" != *,* ]] || return 2
     repository="${OWNER}/${repository}"
   fi
 
@@ -1137,7 +1241,7 @@ normalize_repository() {
   valid_owner "${owner}" || return 3
   valid_repository_name "${name}" || return 3
 
-  if [[ -n "${OWNER}" && "${owner}" != "${OWNER}" ]]; then
+  if [[ -n "${OWNER}" && ",${OWNER,,}," != *",${owner,,},"* ]]; then
     return 1
   fi
 
@@ -1193,7 +1297,7 @@ prepare_repositories() {
         die "Repository outside configured owner: ${input}"
         ;;
       2)
-        die "Repository '${input}' is unqualified and OWNER is not set"
+        die "Repository '${input}' requires exactly one configured owner"
         ;;
       3)
         die "Invalid repository name: ${input}"
@@ -1204,6 +1308,52 @@ prepare_repositories() {
     esac
   done
 
+  REPOSITORIES=("${prepared[@]}")
+}
+
+## @fn prepare_pull_requests()
+## @brief Validates all candidate PR identifiers before any mutation.
+## @details
+## PR records are untrusted text, not authority.  Only fully qualified
+## OWNER/NAME#NUMBER values within the configured owner list are accepted.
+## Deduplication uses case-insensitive repository identity.
+##
+## @par STDIN
+## Nothing is read from STDIN.
+## @par STDOUT
+## Nothing is written to STDOUT.
+## @par STDERR
+## Invalid or out-of-scope identifiers are reported.
+##
+## @returns Nothing is written to STDOUT; REPOSITORIES is normalized.
+## @retval 0 All records were validated.
+## @retval 1 Invalid records terminate the command.
+##
+## @par Examples
+## @code
+## REPOSITORIES=('example/repo#42'); prepare_pull_requests
+## @endcode
+prepare_pull_requests() {
+  local input
+  local repository
+  local number
+  local key
+  local -A seen=()
+  local -a prepared=()
+
+  for input in "${REPOSITORIES[@]}"; do
+    repository="${input%#*}"
+    number="${input##*#}"
+    [[ "${repository}" == */* && "${number}" =~ ^[1-9][0-9]*$ ]] ||
+      die "Invalid pull-request identifier: ${input}"
+    repository="$(normalize_repository "${repository}")" ||
+      die "Invalid or out-of-scope pull-request repository: ${input}"
+    key="${repository,,}#${number}"
+    if [[ -z "${seen[${key}]+x}" ]]; then
+      seen["${key}"]=1
+      prepared+=("${repository}#${number}")
+    fi
+  done
   REPOSITORIES=("${prepared[@]}")
 }
 
@@ -1749,6 +1899,9 @@ process_branch() {
 ## @endcode
 process_repository() {
   local repository="$1"
+  local selected_branch="${2:-}"
+  local selected_sha="${3:-}"
+  local selected_match=""
   local repository_name
   local remote
   local default_branch
@@ -1774,13 +1927,33 @@ process_repository() {
   log "Repository: ${repository}"
 
   local -a branch_ref_args=()
-  mapfile -t branch_ref_args < <(branch_ref_arguments)
+  if [[ -n "${selected_branch}" ]]; then
+    branch_ref_args=("refs/heads/${selected_branch}")
+  else
+    mapfile -t branch_ref_args < <(branch_ref_arguments)
+  fi
 
   if ! matching_branches="$(git ls-remote --heads "${remote}" "${branch_ref_args[@]}")"; then
     error "${repository}: unable to inspect matching branches"
     report_result "ERROR" "${repository}" "ls-remote failed"
     ((FAILED_REPOSITORIES += 1))
     return 0
+  fi
+
+  if [[ -n "${selected_branch}" ]]; then
+    while read -r head ref; do
+      if [[ "${ref}" == "refs/heads/${selected_branch}" &&
+            "${head}" == "${selected_sha}" ]]; then
+        selected_match="${head}"$'\t'"${ref}"
+      fi
+    done <<<"${matching_branches}"
+    if [[ -z "${selected_match}" ]]; then
+      report_result "RACE_SKIPPED" "${selected_branch}" "PR head changed or disappeared"
+      ((SKIPPED_BRANCHES += 1))
+      ((RACE_SKIPPED_BRANCHES += 1))
+      return 0
+    fi
+    matching_branches="${selected_match}"
   fi
 
   if [[ -z "${matching_branches}" ]]; then
@@ -1830,6 +2003,101 @@ process_repository() {
 
   cd "${original_directory}" || die "Unable to return to ${original_directory}"
   rm -rf -- "${directory}"
+}
+
+## @fn process_pull_requests()
+## @brief Revalidates current PR state and signs only exact selected heads.
+## @details
+## The search result is not trusted as proof of a current open PR, its
+## author, or its head location.  Read exact PR metadata using gh.  Restrict
+## both base and head to the named repository; never follow a fork head or
+## an API-provided remote URL.  Compare the PR head SHA with the remote
+## before cloning, then reuse the existing suffix and push-lease checks.
+## A PR may close after inspection; this is snapshot-based work selection,
+## not an atomic lock on the PR lifecycle.  Distinct PRs sharing a head
+## are processed once.  API failures are recorded as failed work, not skips.
+##
+## @par STDIN
+## Nothing is read from STDIN.
+## @par STDOUT
+## Branch results and progress.
+## @par STDERR
+## Lookup and metadata errors.
+##
+## @returns Nothing is returned as data; counters record outcomes.
+## @retval 0 Candidate processing completed, including recorded failures.
+##
+## @par Examples
+## @code
+## process_pull_requests
+## @endcode
+process_pull_requests() {
+  local candidate
+  local repository
+  local number
+  local details
+  local branch
+  local pattern
+  local matched
+  local key
+  local -a fields
+  local -A seen=()
+
+  for candidate in "${REPOSITORIES[@]}"; do
+    repository="${candidate%#*}"
+    number="${candidate##*#}"
+    if ! details="$(gh api --hostname "${GIT_HOST}" \
+      "repos/${repository}/pulls/${number}" --jq \
+      '[.state, .user.login, .base.repo.full_name, (.head.repo.full_name // ""), .head.ref, .head.sha, (.base.repo.archived | tostring), (.base.repo.fork | tostring)] | .[]')"; then
+      report_result "ERROR" "${candidate}" "PR lookup failed"
+      ((FAILED_BRANCHES += 1))
+      continue
+    fi
+    mapfile -t fields <<<"${details}"
+    if [[ "${#fields[@]}" -ne 8 ||
+          "${fields[2],,}" != "${repository,,}" ||
+          ! "${fields[5]}" =~ ^[0-9a-f]{40}$ ]] ||
+      ! is_true_or_false "${fields[6]}" || ! is_true_or_false "${fields[7]}"; then
+      report_result "ERROR" "${candidate}" "invalid PR metadata"
+      ((FAILED_BRANCHES += 1))
+      continue
+    fi
+
+    if [[ "${fields[0]}" != open ||
+          "${fields[1],,}" != "${PR_AUTHOR,,}" ||
+          "${fields[3],,}" != "${repository,,}" ||
+          ( "${fields[6]}" == true && "${INCLUDE_ARCHIVED}" != true ) ||
+          ( "${fields[7]}" == true && "${INCLUDE_FORKS}" != true ) ]]; then
+      report_result "PR_SKIPPED" "${candidate}" "not an eligible same-repository PR"
+      continue
+    fi
+
+    branch="${fields[4]}"
+    if ! git check-ref-format "refs/heads/${branch}"; then
+      report_result "ERROR" "${candidate}" "invalid PR head branch"
+      ((FAILED_BRANCHES += 1))
+      continue
+    fi
+    matched=false
+    for pattern in "${BRANCH_PATTERN_LIST[@]}"; do
+      # Intentionally apply a validated branch glob, not a literal string.
+      # shellcheck disable=SC2053
+      if [[ "${branch}" == ${pattern} ]]; then
+        matched=true
+        break
+      fi
+    done
+    if [[ "${matched}" != true ]]; then
+      report_result "PR_SKIPPED" "${candidate}" "head does not match branch patterns"
+      continue
+    fi
+
+    key="${repository,,}#${branch}"
+    [[ -z "${seen[${key}]+x}" ]] || continue
+    seen["${key}"]=1
+    process_repository "${repository}" "${branch}" "${fields[5]}"
+  done
+  return 0
 }
 
 ## @fn create_git_askpass()
@@ -2031,12 +2299,16 @@ main() {
   find_env_file_argument "$@"
 
   OWNER=""
+  DISCOVERY_UNIT="${DEFAULT_DISCOVERY_UNIT}"
+  PR_AUTHOR=""
   GIT_HOST="${DEFAULT_GIT_HOST}"
   GIT_USER="${DEFAULT_GIT_USER}"
   GIT_TRANSPORT="${DEFAULT_GIT_TRANSPORT}"
   GH_TOKEN=""
   BRANCH_PATTERNS=""
   BRANCH_PATTERN=""
+  INCLUDE_ARCHIVED=false
+  INCLUDE_FORKS=false
   AGENT_NAME=""
   AGENT_EMAIL=""
   SIGNING_KEY_PATH=""
@@ -2057,8 +2329,16 @@ main() {
   prepare_branch_patterns
   read_repositories_from_stdin
 
-  ((${#REPOSITORIES[@]} > 0)) || die "No repositories supplied"
-  prepare_repositories
+  if [[ "${DISCOVERY_UNIT}" == "pull-request" ]]; then
+    if [[ -z "${REPOSITORIES[0]+x}" ]]; then
+      log "No pull requests supplied"
+      return 0
+    fi
+    prepare_pull_requests
+  else
+    ((${#REPOSITORIES[@]} > 0)) || die "No repositories supplied"
+    prepare_repositories
+  fi
 
   WORK_ROOT="$(mktemp -d)"
   readonly WORK_ROOT
@@ -2095,9 +2375,13 @@ main() {
   NO_MATCHING_BRANCH_REPOSITORIES=0
 
   local repository
-  for repository in "${REPOSITORIES[@]}"; do
-    process_repository "${repository}"
-  done
+  if [[ "${DISCOVERY_UNIT}" == "pull-request" ]]; then
+    process_pull_requests
+  else
+    for repository in "${REPOSITORIES[@]}"; do
+      process_repository "${repository}"
+    done
+  fi
 
   printf '\nSummary:\n'
   printf '  Signed branches:            %d\n' "${SIGNED_BRANCHES}"
