@@ -17,6 +17,8 @@ local exceptions; reconcile governance through local ADRs.
 The maintained runtime consists of `src/list_repos.bash` and
 `src/resign_commits.bash`.  Discovery and signing remain separate text-composable
 commands.  The signer independently rechecks repository and ref state.
+ADR-023 adds optional PR-first discovery and multiple permitted owners;
+PR authorship is work selection only, and each invocation has one signing key.
 
 ## Security Invariants
 

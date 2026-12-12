@@ -26,6 +26,7 @@ umask 077
 
 PROGRAM_NAME="${0##*/}"
 
+DEFAULT_DISCOVERY_UNIT="repository"
 DEFAULT_GIT_HOST="github.com"
 DEFAULT_GIT_USER="git"
 DEFAULT_GIT_TRANSPORT="https"
@@ -64,8 +65,8 @@ usage() {
 Usage:
   ${PROGRAM_NAME} [options]
 
-List repositories for an owner, one OWNER/NAME value per line on STDOUT.
-The output is suitable for piping directly to resign_commits.bash.
+List work for one or more owners.  Repository mode emits OWNER/NAME;
+pull-request mode emits OWNER/NAME#NUMBER.  Use the same mode in the signer.
 
 Configuration precedence:
   command-line arguments
@@ -78,7 +79,13 @@ Options:
       Read configuration from FILE.  If omitted, .env is read when present.
 
   --owner OWNER
-      Repository owner to enumerate.  Required.
+      Comma-separated repository owners to enumerate.  Required.
+
+  --discovery-unit UNIT
+      repository (default) or pull-request.
+
+  --pr-author LOGIN
+      One GitHub account login; required in pull-request mode.
 
   --git-host HOST
       GitHub host used by gh.  Default: ${DEFAULT_GIT_HOST}
@@ -100,7 +107,8 @@ Options:
       Deprecated single-pattern alias retained for compatibility.
 
   --limit NUMBER
-      Maximum number of repositories returned.  Default: ${DEFAULT_REPO_LIMIT}
+      Maximum repositories per owner in repository mode.
+      Default: ${DEFAULT_REPO_LIMIT}
 
   --include-archived
       Include archived repositories.  By default, archived repositories are
@@ -119,6 +127,8 @@ Options:
 Environment variables:
   ENV_FILE
   OWNER
+  DISCOVERY_UNIT
+  PR_AUTHOR
   GIT_HOST
   GIT_USER
   GIT_TRANSPORT
@@ -376,6 +386,48 @@ valid_owner() {
   [[ "$1" =~ ^[A-Za-z0-9][A-Za-z0-9-]*$ ]]
 }
 
+## @fn normalize_owners()
+## @brief Validates and normalizes a comma-separated repository owner list.
+## @details
+## Account names are case-insensitive.  Empty fields (including trailing
+## commas) and unsafe names are rejected rather than silently broadening
+## the permitted repository set.  Repeated names retain their first position.
+##
+## @param owners Nonempty comma-separated account names.
+##
+## @par STDIN
+## Nothing is read from STDIN.
+## @par STDOUT
+## Canonical comma-separated lowercase names on success.
+## @par STDERR
+## Nothing is intentionally written to STDERR.
+##
+## @returns Normalized owner list.
+## @retval 0 All names were valid.
+## @retval 1 At least one field was invalid.
+##
+## @par Examples
+## @code
+## normalize_owners 'Example, organization, example'
+## @endcode
+normalize_owners() {
+  local rest="$1"
+  local owner
+  local normalized=""
+
+  while :; do
+    owner="$(trim "${rest%%,*}")"
+    valid_owner "${owner}" || return 1
+    owner="${owner,,}"
+    if [[ ",${normalized}," != *",${owner},"* ]]; then
+      normalized="${normalized:+${normalized},}${owner}"
+    fi
+    [[ "${rest}" == *,* ]] || break
+    rest="${rest#*,}"
+  done
+  printf '%s\n' "${normalized}"
+}
+
 ## @fn valid_git_host()
 ## @brief Validates the restricted Git host grammar.
 ## @details
@@ -473,7 +525,8 @@ capture_process_environment() {
   local name
 
   for name in \
-    ENV_FILE OWNER GIT_HOST GIT_USER GIT_TRANSPORT GH_TOKEN BRANCH_PATTERNS BRANCH_PATTERN \
+    ENV_FILE OWNER DISCOVERY_UNIT PR_AUTHOR GIT_HOST GIT_USER GIT_TRANSPORT GH_TOKEN \
+    BRANCH_PATTERNS BRANCH_PATTERN \
     REPO_LIMIT INCLUDE_ARCHIVED INCLUDE_FORKS VERBOSE; do
     printf -v "PROCESS_${name}_SET" '%s' "false"
     printf -v "PROCESS_${name}" '%s' ""
@@ -512,6 +565,8 @@ capture_process_environment() {
 set_defaults() {
   ENV_FILE=""
   OWNER=""
+  DISCOVERY_UNIT="${DEFAULT_DISCOVERY_UNIT}"
+  PR_AUTHOR=""
   GIT_HOST="${DEFAULT_GIT_HOST}"
   GIT_USER="${DEFAULT_GIT_USER}"
   GIT_TRANSPORT="${DEFAULT_GIT_TRANSPORT}"
@@ -635,7 +690,8 @@ load_env_file() {
     value="$(strip_env_quotes "${value}")"
 
     case "${key}" in
-      OWNER | GIT_HOST | GIT_USER | GIT_TRANSPORT | GH_TOKEN | BRANCH_PATTERNS | BRANCH_PATTERN | \
+      OWNER | DISCOVERY_UNIT | PR_AUTHOR | GIT_HOST | GIT_USER | GIT_TRANSPORT | \
+        GH_TOKEN | BRANCH_PATTERNS | BRANCH_PATTERN | \
         REPO_LIMIT | INCLUDE_ARCHIVED | INCLUDE_FORKS | VERBOSE)
         printf -v "${key}" '%s' "${value}"
         ;;
@@ -678,7 +734,8 @@ apply_process_environment() {
   local value_variable
 
   for name in \
-    OWNER GIT_HOST GIT_USER GIT_TRANSPORT GH_TOKEN BRANCH_PATTERNS BRANCH_PATTERN \
+    OWNER DISCOVERY_UNIT PR_AUTHOR GIT_HOST GIT_USER GIT_TRANSPORT GH_TOKEN \
+    BRANCH_PATTERNS BRANCH_PATTERN \
     REPO_LIMIT INCLUDE_ARCHIVED INCLUDE_FORKS VERBOSE; do
     set_variable="PROCESS_${name}_SET"
     value_variable="PROCESS_${name}"
@@ -733,6 +790,22 @@ parse_options() {
         ;;
       --owner=*)
         OWNER="${1#*=}"
+        ;;
+      --discovery-unit)
+        shift
+        [[ $# -gt 0 ]] || die "--discovery-unit requires a value"
+        DISCOVERY_UNIT="$1"
+        ;;
+      --discovery-unit=*)
+        DISCOVERY_UNIT="${1#*=}"
+        ;;
+      --pr-author)
+        shift
+        [[ $# -gt 0 ]] || die "--pr-author requires a value"
+        PR_AUTHOR="$1"
+        ;;
+      --pr-author=*)
+        PR_AUTHOR="${1#*=}"
         ;;
       --git-host)
         shift
@@ -929,7 +1002,16 @@ validate_configuration() {
   command -v git >/dev/null 2>&1 || die "git is required"
 
   [[ -n "${OWNER}" ]] || die "OWNER must be provided"
-  valid_owner "${OWNER}" || die "Invalid OWNER: ${OWNER}"
+  OWNER="$(normalize_owners "${OWNER}")" || die "Invalid OWNER list"
+  case "${DISCOVERY_UNIT}" in
+    repository) ;;
+    pull-request)
+      [[ -n "${OWNER}" ]] || die "OWNER is required for pull-request discovery"
+      valid_owner "${PR_AUTHOR}" || die "PR_AUTHOR must be one GitHub account name"
+      PR_AUTHOR="${PR_AUTHOR,,}"
+      ;;
+    *) die "DISCOVERY_UNIT must be repository or pull-request" ;;
+  esac
   valid_git_host "${GIT_HOST}" || die "Invalid GIT_HOST: ${GIT_HOST}"
 
   case "${GIT_TRANSPORT}" in
@@ -1085,6 +1167,7 @@ ASKPASS
 }
 
 ## @fn list_repositories()
+## @param owner Validated single repository owner.
 ## @brief Enumerates eligible repositories and writes matching repositories.
 ## @details
 ## This function is part of the command's maintained contract.  Inputs are
@@ -1109,13 +1192,14 @@ ASKPASS
 ## list_repositories
 ## @endcode
 list_repositories() {
+  local owner="$1"
   local -a args
-  local -a repositories
+  local repositories
   local jq_filter
   local repository
 
   args=(
-    repo list "${OWNER}"
+    repo list "${owner}"
     --limit "${REPO_LIMIT}"
     --json "nameWithOwner,isArchived"
   )
@@ -1130,19 +1214,134 @@ list_repositories() {
     jq_filter='.[] | select(.isArchived == false) | .nameWithOwner'
   fi
 
-  log_debug "owner=${OWNER} host=${GIT_HOST} limit=${REPO_LIMIT} include_archived=${INCLUDE_ARCHIVED} include_forks=${INCLUDE_FORKS} branch_patterns=${BRANCH_PATTERN_LIST[*]}"
+  log_debug "owner=${owner} host=${GIT_HOST} limit=${REPO_LIMIT} include_archived=${INCLUDE_ARCHIVED} include_forks=${INCLUDE_FORKS} branch_patterns=${BRANCH_PATTERN_LIST[*]}"
 
-  mapfile -t repositories < <(
-    GH_HOST="${GIT_HOST}" gh "${args[@]}" --jq "${jq_filter}"
-  )
+  if ! repositories="$(GH_HOST="${GIT_HOST}" gh "${args[@]}" --jq "${jq_filter}")"; then
+    error "Unable to enumerate repositories for ${owner}"
+    return 1
+  fi
 
-  for repository in "${repositories[@]}"; do
+  while IFS= read -r repository; do
+    [[ -n "${repository}" ]] || continue
+    if [[ "${repository,,}" != "${owner}/"* ||
+          ! "${repository#*/}" =~ ^[A-Za-z0-9._-]+$ ]]; then
+      error "Unexpected repository identifier for ${owner}"
+      return 1
+    fi
     if repository_has_matching_branch "${repository}"; then
       printf '%s\n' "${repository}"
     else
       log_debug "Skipping ${repository}: no branch matching configured patterns"
     fi
+  done <<<"${repositories}"
+}
+
+## @fn list_pull_requests()
+## @brief Emits open pull-request candidates for one owner and one author.
+## @details
+## The GitHub search is deliberately repository-independent.  Paginated
+## responses that are incomplete or exceed GitHub's 1000-result ceiling
+## are rejected; failed searches must never masquerade as empty work.
+## Search results are routing hints.  The signer independently fetches
+## each exact PR and checks its current head repository, author and branch.
+##
+## @param owner Validated repository owner login.
+##
+## @par STDIN
+## Nothing is read from STDIN.
+## @par STDOUT
+## One OWNER/NAME#NUMBER candidate per line.
+## @par STDERR
+## API failures and malformed result diagnostics.
+##
+## @returns Candidate identifiers.
+## @retval 0 Search completed (possibly with no candidates).
+## @retval 1 Owner lookup or search failed or returned invalid data.
+##
+## @par Examples
+## @code
+## list_pull_requests example
+## @endcode
+list_pull_requests() {
+  local owner="$1"
+  local owner_type
+  local qualifier
+  local candidates
+  local candidate
+  local repository
+  local number
+
+  if ! owner_type="$(gh api --hostname "${GIT_HOST}" "users/${owner}" --jq '.type')"; then
+    error "Unable to identify owner ${owner}"
+    return 1
+  fi
+  case "${owner_type}" in
+    User) qualifier=user ;;
+    Organization) qualifier=org ;;
+    *)
+      error "Unsupported account type for ${owner}"
+      return 1
+      ;;
+  esac
+
+  if ! candidates="$(gh api --hostname "${GIT_HOST}" --method GET --paginate \
+    search/issues -f "q=${qualifier}:${owner} is:pr is:open author:${PR_AUTHOR}" \
+    -F per_page=100 --jq \
+    'if .incomplete_results != false or .total_count > 1000 then error("Incomplete PR search") else .items[] | ((.repository_url | split("/repos/") | last) + "#" + (.number | tostring)) end')"; then
+    error "Pull-request search failed for ${owner}"
+    return 1
+  fi
+
+  while IFS= read -r candidate; do
+    [[ -n "${candidate}" ]] || continue
+    repository="${candidate%#*}"
+    number="${candidate##*#}"
+    if [[ "${repository,,}" != "${owner}/"* ||
+          ! "${repository#*/}" =~ ^[A-Za-z0-9._-]+$ ||
+          ! "${number}" =~ ^[1-9][0-9]*$ ]]; then
+      error "Malformed pull-request search result for ${owner}"
+      return 1
+    fi
+    printf '%s\n' "${candidate}"
+  done <<<"${candidates}"
+}
+
+## @fn discover_work()
+## @brief Iterates configured owners without masking an owner's failure.
+## @details
+## Each owner runs independently.  Partial successful output is retained
+## when another owner fails, but the overall discovery result is nonzero.
+## Pipeline consumers must inspect both command statuses.
+##
+## @par STDIN
+## Nothing is read from STDIN.
+## @par STDOUT
+## Work records for successfully evaluated owners.
+## @par STDERR
+## Discovery errors.
+##
+## @returns Selected work records.
+## @retval 0 All owner discovery operations succeeded.
+## @retval 1 At least one owner discovery operation failed.
+##
+## @par Examples
+## @code
+## discover_work
+## @endcode
+discover_work() {
+  local owner
+  local result=0
+  local -a owners
+  IFS=',' read -r -a owners <<<"${OWNER}"
+
+  for owner in "${owners[@]}"; do
+    if [[ "${DISCOVERY_UNIT}" == "pull-request" ]]; then
+      (list_pull_requests "${owner}") || result=1
+    else
+      (list_repositories "${owner}") || result=1
+    fi
   done
+  return "${result}"
 }
 
 ## @fn main()
@@ -1200,7 +1399,7 @@ main() {
     create_git_askpass
   fi
 
-  list_repositories
+  discover_work
 }
 
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then

@@ -66,6 +66,14 @@ that happen to return 2.
 These negative assertions protect signing integrity and accurate CI outcomes
 without relying on live GitHub mutation.
 
+## Discovery Unit Coverage
+
+Use controlled GitHub CLI responses and local Git repositories to verify
+multiple-owner normalization, PR discovery failure propagation, same-repository
+head selection, single-author validation, deduplication, empty queues,
+and rejection of out-of-scope or stale targets.  Keep the live GitHub smoke
+test read-only and retain the repository-mode interface and signing tests.
+
 ## Artifact Matrix
 
 `make test` runs the suite against the development, stripped, and minified
