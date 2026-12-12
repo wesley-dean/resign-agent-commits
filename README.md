@@ -19,11 +19,17 @@ before push, and updates use exact force-with-lease semantics.
 A multi-parent branch tip reports `MERGE_BOUNDARY` instead of being mistaken for
 a human-owned commit.  If the tip is unsigned and both its author and committer
 emails match the configured agent, RAC reports `SIGNING_BLOCKED` and the run
-finishes with a nonzero status.  This requires operator remediation; RAC does not
-sign or rewrite merge commits.  A signed merge tip with agent-matching email
+finishes with status 2 if no actual failures occur.  This requires operator
+remediation; RAC does not sign or rewrite merge commits.  A signed merge tip with agent-matching email
 metadata must verify before it can remain a benign skip.  Matching emails alone
 do not authenticate the creator, and safe skip results do not audit ancestors.
-See ADR-019 for the exact failure policy and security tradeoffs.
+See ADR-019 and ADR-022 for the signing policy and aggregate exit contract.
+
+The signer returns 0 for a successful evaluation, 1 for execution or
+verification failures, and 2 for a completed evaluation with blocked signing
+but no failures.  Status 2 is still nonzero; it does not authorize merging.
+Scheduled Jenkins jobs may map that result to `UNSTABLE` after deploying the
+revised artifact.  Other failures take precedence and must remain failures.
 
 The normal composition is:
 

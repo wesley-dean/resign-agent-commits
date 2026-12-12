@@ -205,7 +205,8 @@ causes a nonzero overall result even when other branches succeed, while
 non-agent merge tips remain safe skips.  Signed agent-identified merge tips
 must verify before a benign skip, and no result asserts that ancestor history
 is fully signed.  The decision intentionally refines ADR-018's reporting and
-exit-status behavior without expanding its signing authority.
+exit-status behavior without expanding its signing authority; ADR-022 further
+refines the aggregate counters and numeric status.
 
 See [ADR-019](adr/ADR-019-report-unsigned-agent-merge-tips-as-signing-blocked.md).
 
@@ -232,3 +233,15 @@ retaining its security and supply-chain constraints. Effective Jenkins
 execution and any follow-up pin restoration require separate verification.
 
 See [ADR-021](adr/ADR-021-migrate-routine-dependency-updates-to-renovate.md).
+
+### ADR-022: Distinguish Blocked Signing from Execution Failure
+
+A completed scan with unsigned agent-identified merge tips but no genuine
+failures now returns status 2, while execution and verification failures
+return status 1 and take precedence.  The blocked counter is independent of
+failed branches; safe skips and signing restrictions remain unchanged.
+This partially supersedes ADR-019's aggregate reporting contract without
+expanding signing authority.  Jenkins may classify status 2 as unstable
+after deploying the revised release and updating its job definition.
+
+See [ADR-022](adr/ADR-022-distinguish-blocked-signing-from-execution-failure.md).

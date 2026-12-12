@@ -121,6 +121,11 @@ Options:
   -h, --help
       Display this help.
 
+Exit statuses:
+  0  Completed without failures or blocked signing.
+  1  Execution or verification failure.
+  2  Completed with blocked signing and no failures.
+
 Environment variables:
   ENV_FILE
   OWNER
@@ -1514,7 +1519,7 @@ verify_rewritten_history() {
 ## handled as data and are not evaluated as shell source.  Callers rely on its
 ## documented stream separation and fail-closed behavior.  An unsigned
 ## agent-identified merge tip cannot be safely rewritten under ADR-018 and
-## counts as a branch failure.  Email matching is not cryptographic proof of
+## counts separately as blocked signing.  Email matching is not proof of
 ## who originally created that commit.
 ##
 ## @param repository Normalized OWNER/NAME repository identifier.
@@ -1550,6 +1555,8 @@ process_branch() {
   local tip_short_sha
   local tip_author
   local tip_committer
+  local tip_object
+  local tip_headers
   local remote_head
   local new_head
   local commit_count
@@ -1605,12 +1612,15 @@ process_branch() {
         tip_committer="$(git show -s --format='%ce' "${expected_head}")"
         if [[ "${tip_author}" == "${AGENT_EMAIL}" &&
               "${tip_committer}" == "${AGENT_EMAIL}" ]]; then
-          if ! commit_has_signature "${expected_head}"; then
+          # Read the object before classifying its signature.  A failed read
+          # is an execution failure, not a blocked-only result.
+          tip_object="$(git cat-file commit "${expected_head}")"
+          tip_headers="${tip_object%%$'\n\n'*}"
+          if [[ $'\n'"${tip_headers}" != *$'\ngpgsig '* ]]; then
             warn "${repository}:${branch}: unsigned agent-identified merge tip"
             report_result "SIGNING_BLOCKED" "${branch}" \
               "unsigned merge tip ${tip_short_sha}; recreate linear history or resolve manually"
             ((SIGNING_BLOCKED_BRANCHES += 1))
-            ((FAILED_BRANCHES += 1))
             return 0
           fi
 
@@ -1906,12 +1916,12 @@ create_allowed_signers_file() {
 }
 
 ## @fn signing_result_status()
-## @brief Reports whether any repository or branch failed signing.
+## @brief Returns the aggregate signing evaluation status.
 ## @details
-## The caller aggregates separate repository and branch counters, including
-## signing-blocked branch tips.  A blocked merge tip increments FAILED_BRANCHES
-## even though no rewrite is attempted; this predicate therefore reports a
-## nonzero status for mixed batches with any such branch.
+## ADR-022 separates an incomplete but completed evaluation from a failed
+## execution.  Failed branches and repositories take precedence over any
+## number of blocked branches.  Blocked signing remains nonzero and does not
+## authorize a rewrite or establish that history is fully signed.
 ##
 ## @par STDIN
 ## Nothing is read from STDIN.
@@ -1922,17 +1932,67 @@ create_allowed_signers_file() {
 ##
 ## @returns Nothing is written to STDOUT.
 ##
-## @retval 0 No branch or repository failure has been recorded.
-## @retval 1 At least one branch or repository failure has been recorded.
+## @retval 0 No failures or signing-blocked branches were recorded.
+## @retval 1 At least one branch or repository failure was recorded.
+## @retval 2 Signing was blocked, but no failures were recorded.
 ##
 ## @par Examples
 ## @code
-## if ! signing_result_status; then
-##   return 1
-## fi
+## result=0
+## signing_result_status || result=$?
 ## @endcode
 signing_result_status() {
-  ((FAILED_BRANCHES == 0 && FAILED_REPOSITORIES == 0))
+  if ((FAILED_BRANCHES > 0 || FAILED_REPOSITORIES > 0)); then
+    return 1
+  fi
+  if ((SIGNING_BLOCKED_BRANCHES > 0)); then
+    return 2
+  fi
+  return 0
+}
+
+## @fn finish_signing_run()
+## @brief Removes temporary state and preserves only authorized exit statuses.
+## @details
+## The EXIT trap receives the actual process status.  A subordinate command
+## can also return 2, so only an explicitly completed aggregate evaluation
+## may preserve that value.  Cleanup failure is an execution failure even
+## when the evaluation otherwise completed.  WORK_ROOT is initialized before
+## installing the trap and is assigned only by this invocation of main.
+##
+## @param status Actual status observed at process exit.
+##
+## @par STDIN
+## Nothing is read from STDIN.
+## @par STDOUT
+## Nothing is written to STDOUT.
+## @par STDERR
+## Cleanup diagnostics may be written by rm.
+##
+## @returns Does not return; exits the process after cleanup.
+##
+## @retval 0 Successful completion or successful help invocation.
+## @retval 1 Execution, verification, or cleanup failed.
+## @retval 2 Completed aggregate evaluation with blocked signing only.
+##
+## @par Examples
+## @code
+## trap 'finish_signing_run "$?"' EXIT
+## @endcode
+finish_signing_run() {
+  local status="$1"
+
+  if [[ -n "${WORK_ROOT}" ]] && ! rm -rf -- "${WORK_ROOT}"; then
+    exit 1
+  fi
+
+  if ((status == 0)); then
+    exit 0
+  fi
+  if ((status == 2)) && [[ "${SIGNING_RESULT_COMPLETE}" == "true" ]]; then
+    exit 2
+  fi
+  exit 1
 }
 
 ## @fn main()
@@ -1954,16 +2014,19 @@ signing_result_status() {
 ## @returns Command-specific output as documented by the executable contract.
 ##
 ## @retval 0 No repository or branch failures or signing-blocked branches.
-## @retval 1 A repository or branch failed, including an unsigned
-## agent-identified merge tip that policy prohibits rewriting.
-## @note Non-zero statuses from subordinate commands may be propagated when
-## they are not explicitly translated by this function.
+## @retval 1 A repository, branch, or execution failure occurred.
+## @retval 2 Evaluation completed with blocked signing and no failures.
+## @note The EXIT trap normalizes unexpected execution statuses to 1.
 ##
 ## @par Examples
 ## @code
 ## main --help
 ## @endcode
 main() {
+  WORK_ROOT=""
+  SIGNING_RESULT_COMPLETE=false
+  trap 'finish_signing_run "$?"' EXIT
+
   capture_process_environment
   find_env_file_argument "$@"
 
@@ -2013,8 +2076,6 @@ main() {
   export GIT_TERMINAL_PROMPT=0
   export GH_TOKEN
 
-  trap 'rm -rf -- "${WORK_ROOT}"' EXIT
-
   if [[ "${GIT_TRANSPORT}" == "https" ]]; then
     create_git_askpass
   fi
@@ -2051,9 +2112,10 @@ main() {
   printf '  Failed branches:            %d\n' "${FAILED_BRANCHES}"
   printf '  Failed repositories:        %d\n' "${FAILED_REPOSITORIES}"
 
-  if ! signing_result_status; then
-    return 1
-  fi
+  local result=0
+  signing_result_status || result=$?
+  SIGNING_RESULT_COMPLETE=true
+  return "${result}"
 }
 
 if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then

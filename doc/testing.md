@@ -58,9 +58,11 @@ boundaries where executable evidence is practical.  See `doc/threat-modeling.md`
 RAC's signing-boundary tests use temporary local Git repositories with bare
 remotes to reproduce real ancestry.  They distinguish multi-parent merge
 commits from single-parent human-authored tips, require unsigned
-agent-identified merge tips to fail the aggregate result without rewriting
-history, and confirm that non-agent boundaries remain safe skips.  Mixed
-branch batches must not report success when one branch cannot be signed.
+agent-identified merge tips to return 2 without rewriting history, and
+confirm that non-agent boundaries remain safe skips.  Mixed branch batches
+must return 1 when a genuine failure coexists with blocked signing.  Public
+executable tests distinguish completed blocked runs from subordinate errors
+that happen to return 2.
 These negative assertions protect signing integrity and accurate CI outcomes
 without relying on live GitHub mutation.
 
