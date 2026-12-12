@@ -409,8 +409,9 @@ setup() {
     [ "$MERGE_BOUNDARY_BRANCHES" -eq 0 ]
     [ "$SIGNING_BLOCKED_BRANCHES" -eq 1 ]
     [ "$HUMAN_BOUNDARY_BRANCHES" -eq 0 ]
-    [ "$FAILED_BRANCHES" -eq 1 ]
-    ! signing_result_status
+    [ "$FAILED_BRANCHES" -eq 0 ]
+    run signing_result_status
+    [ "$status" -eq 2 ]
     [ "$(git rev-parse HEAD)" = "$expected_head" ]
     [ "$(git ls-remote origin refs/heads/agent/merge-tip | cut -f1)" = "$expected_head" ]
   ) >"$root/report"

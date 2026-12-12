@@ -84,12 +84,17 @@ protected branch's signature requirement.
 
 Mitigation: classify multi-parent tips separately from human-owned tips;
 when both declared email fields match the agent and the merge tip is unsigned,
-report `SIGNING_BLOCKED`, increment the failed-branch count, and return nonzero
-overall.  Do not rewrite the merge or weaken signing policy.  Existing
-signatures on agent-identified merge tips are verified before benign skipping.
+report `SIGNING_BLOCKED`, increment the separate blocked-branch count, and
+return 2 for a completed blocked-only evaluation.  Actual execution and
+verification failures take precedence and return 1; an unsuccessful object
+read or subordinate command must not masquerade as a blocked-only result.
+Do not rewrite the merge or weaken signing policy.  Existing signatures on
+agent-identified merge tips are verified before benign skipping.
 
 Residual risk: author and committer emails can be spoofed.  A forged
-agent-identified merge tip can cause an intentional failure/denial of service.
+agent-identified merge tip can cause a persistent nonzero outcome.  Scheduled
+callers may distinguish that outcome from a genuine failure, but must not
+translate it to successful signing or apply the mapping to bootstrap errors.
 A signed merge tip does not prove its ancestors were audited or signed.
 Operators remain responsible for enforcing branch protection and choosing a
 safe remediation path.

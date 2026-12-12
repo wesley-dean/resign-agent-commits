@@ -61,10 +61,11 @@ set_boundary_counters() {
     expected_head="$(git rev-parse HEAD)"
     process_branch example/repo main agent/merge-tip "$expected_head"
     [ "$SIGNING_BLOCKED_BRANCHES" -eq 1 ]
-    [ "$FAILED_BRANCHES" -eq 1 ]
+    [ "$FAILED_BRANCHES" -eq 0 ]
     [ "$MERGE_BOUNDARY_BRANCHES" -eq 0 ]
     [ "$SKIPPED_BRANCHES" -eq 0 ]
-    ! signing_result_status
+    run signing_result_status
+    [ "$status" -eq 2 ]
     [ "$(git ls-remote origin refs/heads/agent/merge-tip | cut -f1)" = "$expected_head" ]
     [ "$(git rev-parse HEAD)" = "$expected_head" ]
   ) >"$root/stdout" 2>"$root/stderr"
@@ -117,8 +118,9 @@ set_boundary_counters() {
     [ "$SIGNING_BLOCKED_BRANCHES" -eq 1 ]
     [ "$HUMAN_BOUNDARY_BRANCHES" -eq 1 ]
     [ "$SKIPPED_BRANCHES" -eq 1 ]
-    [ "$FAILED_BRANCHES" -eq 1 ]
-    ! signing_result_status
+    [ "$FAILED_BRANCHES" -eq 0 ]
+    run signing_result_status
+    [ "$status" -eq 2 ]
     [ "$(git ls-remote origin refs/heads/agent/merge-tip | cut -f1)" = "$agent_head" ]
     [ "$(git ls-remote origin refs/heads/agent/human-tip | cut -f1)" = "$human_head" ]
   ) >"$root/stdout" 2>"$root/stderr"
@@ -127,12 +129,15 @@ set_boundary_counters() {
   grep -Fq 'HUMAN_BOUNDARY' "$root/stdout"
 }
 
-@test "a batch with no signing failures returns successful completion status" {
+@test "aggregate status distinguishes success blocked signing and failures" {
   require_function signing_result_status
-  FAILED_BRANCHES=0
-  FAILED_REPOSITORIES=0
+  set_boundary_counters
   run signing_result_status
   [ "$status" -eq 0 ]
+
+  SIGNING_BLOCKED_BRANCHES=1
+  run signing_result_status
+  [ "$status" -eq 2 ]
 
   FAILED_BRANCHES=1
   run signing_result_status
@@ -140,6 +145,15 @@ set_boundary_counters() {
 
   FAILED_BRANCHES=0
   FAILED_REPOSITORIES=1
+  run signing_result_status
+  [ "$status" -eq 1 ]
+
+  SIGNING_BLOCKED_BRANCHES=0
+  run signing_result_status
+  [ "$status" -eq 1 ]
+
+  FAILED_REPOSITORIES=0
+  FAILED_BRANCHES=1
   run signing_result_status
   [ "$status" -eq 1 ]
 }
@@ -160,7 +174,8 @@ set_boundary_counters() {
     [ "$MERGE_BOUNDARY_BRANCHES" -eq 0 ]
     [ "$POLICY_REJECTED_BRANCHES" -eq 1 ]
     [ "$FAILED_BRANCHES" -eq 1 ]
-    ! signing_result_status
+    run signing_result_status
+    [ "$status" -eq 1 ]
     [ "$(git ls-remote origin refs/heads/agent/invalid-merge | cut -f1)" = "$invalid_head" ]
   ) >"$root/stdout" 2>"$root/stderr"
 
@@ -187,10 +202,85 @@ set_boundary_counters() {
     [ "$POLICY_REJECTED_BRANCHES" -eq 1 ]
     [ "$SIGNING_BLOCKED_BRANCHES" -eq 0 ]
     [ "$FAILED_BRANCHES" -eq 1 ]
-    ! signing_result_status
+    run signing_result_status
+    [ "$status" -eq 1 ]
     [ "$(git ls-remote origin refs/heads/agent/invalid-linear | cut -f1)" = "$invalid_head" ]
   ) >"$root/stdout" 2>"$root/stderr"
 
   grep -Fq 'POLICY_REJECTED' "$root/stdout"
   ! grep -Fq 'SIGNING_BLOCKED' "$root/stdout"
+}
+
+prepare_cli_merge_fixture() {
+  local root="$1"
+
+  make_merge_fixture "$root" agent/merge-tip agent@example.test
+  mkdir -p "$root/bin"
+  ssh-keygen -q -t ed25519 -N '' -f "$root/key"
+  export RAC_TEST_GIT
+  RAC_TEST_GIT="$(command -v git)"
+  export RAC_TEST_REMOTE="$root/repo.git"
+  cat >"$root/bin/git" <<'GIT_WRAPPER'
+#!/usr/bin/env bash
+if [[ "${RAC_TEST_FAIL_FETCH:-false}" == true && "$1" == fetch ]]; then
+  exit 2
+fi
+if [[ "${RAC_TEST_FAIL_OBJECT:-false}" == true && "$1" == cat-file ]]; then
+  exit 2
+fi
+exec "$RAC_TEST_GIT" -c \
+  "url.${RAC_TEST_REMOTE}.insteadOf=git@rac.invalid:example/repo.git" "$@"
+GIT_WRAPPER
+  chmod +x "$root/bin/git"
+}
+
+run_cli_merge_fixture() {
+  local root="$1"
+  shift
+
+  run env PATH="$root/bin:$PATH" "$RAC_ARTIFACT" \
+    --git-transport ssh --git-host rac.invalid --git-user git \
+    --owner example --agent-name 'Test Agent' \
+    --agent-email agent@example.test --signing-key "$root/key" \
+    --branch-pattern agent/merge-tip "$@" example/repo </dev/null
+}
+
+@test "executable returns exactly two for blocked signing without mutation" {
+  require_function signing_result_status
+  root="$BATS_TEST_TMPDIR/cli-blocked"
+  prepare_cli_merge_fixture "$root"
+  expected_head="$(git --git-dir="$root/repo.git" rev-parse agent/merge-tip)"
+
+  run_cli_merge_fixture "$root" --dry-run
+  [ "$status" -eq 2 ]
+  [[ "$output" == *SIGNING_BLOCKED* ]]
+  [[ "$output" =~ Failed\ branches:[[:space:]]+0 ]]
+  [ "$(git --git-dir="$root/repo.git" rev-parse agent/merge-tip)" = "$expected_head" ]
+
+  run_cli_merge_fixture "$root"
+  [ "$status" -eq 2 ]
+  [[ "$output" == *SIGNING_BLOCKED* ]]
+  [ "$(git --git-dir="$root/repo.git" rev-parse agent/merge-tip)" = "$expected_head" ]
+}
+
+@test "subordinate exit two is an execution failure not blocked signing" {
+  require_function signing_result_status
+  root="$BATS_TEST_TMPDIR/cli-error"
+  prepare_cli_merge_fixture "$root"
+  export RAC_TEST_FAIL_FETCH=true
+
+  run_cli_merge_fixture "$root" --dry-run
+  [ "$status" -eq 1 ]
+  [[ "$output" != *SIGNING_BLOCKED* ]]
+}
+
+@test "failed merge object lookup is not classified as blocked signing" {
+  require_function signing_result_status
+  root="$BATS_TEST_TMPDIR/cli-object-error"
+  prepare_cli_merge_fixture "$root"
+  export RAC_TEST_FAIL_OBJECT=true
+
+  run_cli_merge_fixture "$root" --dry-run
+  [ "$status" -eq 1 ]
+  [[ "$output" != *SIGNING_BLOCKED* ]]
 }

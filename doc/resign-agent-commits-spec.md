@@ -53,8 +53,8 @@ the original author nor authorize rewriting across the boundary.
 
 An unsigned merge tip with both author and committer emails matching the
 configured agent identity reports `SIGNING_BLOCKED`.  RAC does not rewrite
-this history: the branch counts as a signing failure and the overall signer
-returns nonzero, even when other branches succeed.  Matching email fields
+this history: the branch increments the signing-blocked count independently
+of failures.  The overall signer returns 2 when no other failure occurs.  Matching email fields
 are only identification metadata; they cannot authorize rewriting a merge.
 
 A merge tip with different author or committer identity remains a benign
@@ -99,11 +99,21 @@ signed.  It does not rewrite commits or push a branch.
 
 ## Exit Behavior
 
-Configuration errors terminate the command with failure.
+The signer summarizes branch and repository outcomes using the following
+aggregate status contract, including in dry-run mode:
 
-The signer summarizes branch and repository outcomes.  Policy-rejected or failed
-branches/repositories make the final signer status non-zero.  Safe no-op and
-race-skip classifications do not authorize mutation.
+| Status | Meaning |
+| --- | --- |
+| 0 | Completed without failures or blocked signing. |
+| 1 | Configuration, execution, repository, branch, or verification failure. |
+| 2 | Completed with blocked signing and no failures. |
+
+A genuine failure takes precedence over blocked branches.  The signer reserves
+status 2 for an explicitly completed aggregate evaluation and normalizes
+unexpected nonzero execution statuses after entry to 1.  A launch failure
+outside the executable is not a completed evaluation.  Safe no-op and
+race-skip classifications do not authorize mutation.  The blocked and failed
+branch counters are separate.  See ADR-022.
 
 ## Non-Promises
 
